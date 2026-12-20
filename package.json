@@ -1,8 +1,11 @@
 {
-  "name": "server",
+  "name": "caterpro-server",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "CaterPro catering management API - Express, MongoDB, BetterAuth, SSLCommerz, Gemini",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "test": "node test-api.js",
     "start": "node src/server.js",
