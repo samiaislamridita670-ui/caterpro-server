@@ -13,3 +13,5 @@ npm-debug.log*
 # Backups / scratch
 *.backup.*
 *.bak-*
+
+src/auth.js.backup
