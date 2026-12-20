@@ -1,0 +1,54 @@
+# Render Blueprint — CaterPro API (Express + MongoDB)
+#
+# Connect the `server/` repository as a Render Blueprint and Render creates
+# the web service below from this file. Secrets are NEVER stored here: every
+# sensitive variable is marked `sync: false` and is entered once in the
+# Render dashboard (Environment → Environment Variables).
+#
+# Docs: https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: caterpro-api
+    runtime: node
+    plan: free # free instance sleeps after inactivity; use starter/pro for uptime
+    region: oregon # pick the region closest to your MongoDB Atlas cluster
+    buildCommand: npm ci
+    startCommand: npm start # -> node src/server.js (package.json "start")
+    healthCheckPath: /api/health # returns 200 JSON: { success, server, database, project }
+    autoDeploy: true
+
+    envVars:
+      # --- runtime ---
+      # Render injects PORT automatically; the server binds to process.env.PORT.
+      - key: NODE_ENV
+        value: production
+
+      # --- core (set these in the Render dashboard) ---
+      - key: CLIENT_URL
+        sync: false # frontend origin(s), comma-separated:
+        #            https://caterpro.vercel.app,https://caterpro-git-<branch>.vercel.app
+      - key: CORS_ORIGIN
+        sync: false # optional extra allowed origin(s), comma-separated
+      - key: MONGODB_URI
+        sync: false # MongoDB Atlas connection string
+      - key: JWT_SECRET
+        sync: false # BetterAuth secret:
+        #            node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
+      - key: PUBLIC_API_URL
+        sync: false # https://caterpro-api.onrender.com (SSLCommerz callback base)
+      - key: BETTER_AUTH_URL
+        sync: false # same as PUBLIC_API_URL (BetterAuth baseURL)
+
+      # --- SSLCommerz (sandbox: https://developer.sslcommerz.com/) ---
+      - key: SSLCOMMERZ_STORE_ID
+        sync: false
+      - key: SSLCOMMERZ_STORE_PASSWORD
+        sync: false
+      - key: SSLCOMMERZ_BASE_URL
+        sync: false # default https://sandbox.sslcommerz.com; live: https://securepay.sslcommerz.com
+      - key: GEMINI_MODEL
+        sync: false # optional, default gemini-2.5-flash,gemini-2.0-flash,gemini-1.5-flash
+
+      # --- Google Gemini (https://aistudio.google.com/apikey) ---
+      - key: GEMINI_API_KEY
+        sync: false

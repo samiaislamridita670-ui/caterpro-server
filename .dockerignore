@@ -1,0 +1,22 @@
+# Build artifacts
+.next/
+node_modules/
+out/
+build/
+coverage/
+.vercel
+
+# Backups and scratch files
+*.backup
+*.backup.*
+*.bak-*
+page.backup.tsx
+
+# Never bake local secrets into an image
+.env
+.env.*
+!.env.example
+
+# Docs / tests are not needed inside the runtime image
+*.md
+test-*.js
