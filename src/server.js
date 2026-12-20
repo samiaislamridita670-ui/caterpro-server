@@ -1047,13 +1047,6 @@ app.post("/api/payments", auth, allow("customer"), database,
   try {
     const { bookingId } = req.valid;
 
-    if (!SSLCOMMERZ.configured) {
-      return res.status(503).json({
-        success: false,
-        message: "Payment gateway is not configured. Add SSLCOMMERZ_STORE_ID and SSLCOMMERZ_STORE_PASSWORD (sandbox credentials from https://developer.sslcommerz.com/) to server/.env."
-      });
-    }
-
     const booking = await db.collection("bookings").findOne({
       _id: new ObjectId(bookingId),
       customerId: req.user.id
@@ -1065,6 +1058,15 @@ app.post("/api/payments", auth, allow("customer"), database,
     }
     if (booking.paymentStatus === "Paid") {
       return res.status(409).json({ message: "This booking is already paid" });
+    }
+
+    // Credentials are only needed to contact the gateway; business-rule checks
+    // above run first so callers always get the precise reason they can't pay.
+    if (!SSLCOMMERZ.configured) {
+      return res.status(503).json({
+        success: false,
+        message: "Payment gateway is not configured. Add SSLCOMMERZ_STORE_ID and SSLCOMMERZ_STORE_PASSWORD (sandbox credentials from https://developer.sslcommerz.com/) to server/.env."
+      });
     }
 
     const payments = db.collection("payments");
