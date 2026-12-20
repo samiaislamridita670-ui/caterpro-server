@@ -9,7 +9,13 @@ const { toNodeHandler } = require("better-auth/node");
 
 const app = express();
 
-const EXTRA_ORIGINS = [process.env.CLIENT_URL, process.env.CORS_ORIGIN]
+// Browser origins allowed to call the API. CLIENT_URL and CORS_ORIGIN may
+// list several origins separated by commas, e.g.
+//   CLIENT_URL=https://caterpro.vercel.app,https://caterpro-git-main.vercel.app
+// so a production site and its Vercel preview deployments both work.
+const EXTRA_ORIGINS = `${process.env.CLIENT_URL || ""},${process.env.CORS_ORIGIN || ""}`
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/+$/, ""))
   .filter(Boolean);
 
 app.use(cors({
@@ -17,10 +23,28 @@ app.use(cors({
     if (!origin || /^http:\/\/localhost(:\d+)?$/.test(origin) ||
         origin.endsWith(".netlify.app") ||
         EXTRA_ORIGINS.includes(origin)) return callback(null, true);
-    callback(new Error("Origin not allowed"));
+    // Disallowed origin: no CORS headers, so the browser blocks the response
+    // (instead of failing the request with a 500).
+    callback(null, false);
   },
   credentials: true
 }));
+
+// Behind Render's HTTPS proxy the client IP must come from X-Forwarded-For,
+// otherwise every request would be rate-limited as coming from the proxy.
+if (process.env.NODE_ENV === "production") app.set("trust proxy", 1);
+
+// BetterAuth resolves the client IP on its own for its own rate limiter. A
+// proxy can forward a chain of addresses, which it refuses to interpret
+// without trustedProxies and then falls back to ONE shared bucket for every
+// client. Publish a single normalized address instead so authentication rate
+// limiting stays per-client in production (same hop our own limiter uses).
+app.use((req, res, next) => {
+  const forwarded = req.headers["x-forwarded-for"];
+  const first = (Array.isArray(forwarded) ? forwarded[0] : String(forwarded || "").split(",")[0])?.trim();
+  req.headers["x-real-ip"] = first || req.socket?.remoteAddress || "";
+  next();
+});
 
 app.use(express.json({ limit: "2mb" }));
 // SSLCommerz posts callbacks as application/x-www-form-urlencoded

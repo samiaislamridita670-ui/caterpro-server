@@ -20,6 +20,15 @@ const { bearer } = require("better-auth/plugins");
 
 const SCRYPT_KEYLEN = 64;
 
+// Origins may be configured as a comma-separated list so the API can accept
+// both the production frontend and its preview deployments.
+function originList(value) {
+  return String(value || "")
+    .split(",")
+    .map((origin) => origin.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+}
+
 // Legacy-compatible password hash: "<salt>:<scrypt-hex>"
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
@@ -59,7 +68,9 @@ function createAuth({ db, client }) {
     trustedOrigins: [
       "http://localhost:3000",
       "http://localhost:3001",
-      ...(process.env.CLIENT_URL ? [process.env.CLIENT_URL] : [])
+      ...originList(process.env.CLIENT_URL),
+      ...originList(process.env.CORS_ORIGIN),
+      ...originList(process.env.BETTER_AUTH_URL)
     ],
 
     emailAndPassword: {
@@ -88,6 +99,14 @@ function createAuth({ db, client }) {
     },
     account: { modelName: "accounts" },
     verification: { modelName: "verifications" },
+
+    // `x-real-ip` is published by the Express middleware in server.js, so
+    // rate limiting stays per-client even behind Render's HTTPS proxy.
+    advanced: {
+      ipAddress: {
+        ipAddressHeaders: ["x-real-ip"]
+      }
+    },
 
     rateLimit: {
       enabled: true,
