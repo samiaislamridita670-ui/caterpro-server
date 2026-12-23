@@ -139,12 +139,18 @@ const loginSchema = z.object({
   password: z.string().min(1).max(128)
 });
 
+// requestId is an optional client-generated idempotency key: one value per
+// booking form session, so a double click, a page retry or a resubmit after a
+// lost response reuses the same key and can never create a second booking.
 const bookingCreateSchema = z.object({
   packageId: objectIdString,
   eventDate: z.string().trim().min(4).max(64),
   guests: z.coerce.number().int().min(1).max(100000),
   location: z.string().trim().min(1).max(200),
-  notes: z.string().max(1000).optional()
+  notes: z.string().max(1000).optional(),
+  requestId: z.string().trim().min(8).max(64)
+    .regex(/^[A-Za-z0-9_-]+$/, "must be alphanumeric with - or _")
+    .optional()
 });
 
 const paymentInitSchema = z.object({
@@ -193,6 +199,18 @@ async function connectDB() {
     await db.collection("packages").createIndex({ category: 1 });
     await db.collection("bookings").createIndex({ customerId: 1 });
     await db.collection("bookings").createIndex({ status: 1 });
+
+    // Duplicate-submission backstop: one booking per client idempotency key.
+    // (Legacy documents carry no requestId, so the partial index only applies
+    // to new bookings and can never collide with existing data.)
+    try {
+      await db.collection("bookings").createIndex(
+        { requestId: 1 },
+        { unique: true, partialFilterExpression: { requestId: { $exists: true } }, name: "bookings_request_id_uidx" }
+      );
+    } catch (error) {
+      console.warn("bookings index note:", error.message);
+    }
 
     // Payment integrity: at most ONE paid payment per booking + unique tran ids
     // (database-level backstop against duplicate successful payments)
@@ -740,6 +758,27 @@ app.post("/api/bookings", auth, allow("customer"), database,
 
     if (!selectedPackage) return res.status(404).json({ message: "Package not found" });
 
+    // Duplicate-submission guard #2: an identical booking (same customer,
+    // package, date and venue) inside a short window is a re-submit, not a
+    // second event. Catches double-submits from clients that send no
+    // requestId. eventDate is part of the match so two genuinely different
+    // events are never collapsed.
+    const recent = await bookings.findOne({
+      customerId: req.user.id,
+      packageId,
+      eventDate: parsedDate,
+      location: location.trim(),
+      createdAt: { $gte: new Date(Date.now() - 30_000) }
+    });
+    if (recent) {
+      return res.status(200).json({
+        success: true,
+        duplicate: true,
+        message: "This booking was already submitted.",
+        data: recent
+      });
+    }
+
     // Totals are always calculated server-side: package price x guest count
     const booking = {
       customerId: req.user.id,
@@ -756,10 +795,34 @@ app.post("/api/bookings", auth, allow("customer"), database,
       status: "Pending",
       paymentStatus: "Unpaid",
       progress: "Pending",
+      ...(requestId ? { requestId } : {}),
       createdAt: new Date()
     };
 
-    const result = await db.collection("bookings").insertOne(booking);
+    let result;
+    try {
+      result = await bookings.insertOne(booking);
+    } catch (error) {
+      // Unique requestId index fired: either a concurrent request with our key
+      // won the race, or the key belongs to another customer. Only the owner
+      // ever gets the stored booking back; a foreign key is a clean conflict.
+      if (error?.code === 11000 && requestId) {
+        const winner = await bookings.findOne({ requestId, customerId: req.user.id });
+        if (winner) {
+          return res.status(200).json({
+            success: true,
+            duplicate: true,
+            message: "This booking was already submitted.",
+            data: winner
+          });
+        }
+        return res.status(409).json({
+          message: "That submission key is already in use. Please reload the page and try again."
+        });
+      }
+      throw error;
+    }
+
     res.status(201).json({
       success: true,
       data: { ...booking, _id: result.insertedId }
