@@ -62,6 +62,9 @@ const SSLCOMMERZ = {
 };
 const CLIENT_URL = (process.env.CLIENT_URL || "http://localhost:3000").replace(/\/+$/, "");
 const PUBLIC_API_URL = (process.env.PUBLIC_API_URL || `http://localhost:${PORT}`).replace(/\/+$/, "");
+// Every payment session is initiated in Bangladeshi Taka; verification must
+// confirm the gateway validated a BDT transaction.
+const EXPECTED_CURRENCY = "BDT";
 
 // In-memory sliding-window rate limiter (per route + client IP).
 // Used on authentication and AI endpoints; resets on server restart.
@@ -1213,10 +1216,34 @@ async function verifyAndComplete(payment, valId) {
       message: `Gateway verification failed (${verification?.status || "no response"}) - payment not confirmed`
     };
   }
+
+  // Transaction ID: the gateway must be confirming THIS payment, so a val_id
+  // lifted from another transaction can never release our booking.
+  const reportedTranId = verification.tran_id ?? verification.tranId;
+  if (reportedTranId !== undefined && reportedTranId !== null &&
+      String(reportedTranId) !== String(payment.tranId)) {
+    console.warn(`Payment tranId mismatch for ${payment.tranId}: gateway says ${reportedTranId}`);
+    return { ok: false, httpStatus: 409, message: "Gateway transaction id does not match this payment - rejected" };
+  }
+
   if (verification.amount !== undefined && verification.amount !== null &&
       Math.abs(Number(verification.amount) - Number(payment.amount)) > 0.01) {
     console.warn(`Payment amount mismatch for ${payment.tranId}: expected ${payment.amount}, gateway says ${verification.amount}`);
     return { ok: false, httpStatus: 409, message: "Verified amount does not match the booking total - payment rejected" };
+  }
+
+  // Currency: every session is initiated in BDT, so a different currency means
+  // the verification describes some other transaction. If the gateway omits the
+  // field we log it and rely on the tranId + amount checks rather than block a
+  // legitimate payment on a field we cannot read.
+  const reportedCurrency = verification.currency ?? verification.currency_code;
+  if (reportedCurrency !== undefined && reportedCurrency !== null &&
+      String(reportedCurrency).toUpperCase() !== EXPECTED_CURRENCY) {
+    console.warn(`Payment currency mismatch for ${payment.tranId}: expected ${EXPECTED_CURRENCY}, gateway says ${reportedCurrency}`);
+    return { ok: false, httpStatus: 409, message: `Verified currency does not match ${EXPECTED_CURRENCY} - payment rejected` };
+  }
+  if (reportedCurrency === undefined || reportedCurrency === null) {
+    console.warn(`Payment ${payment.tranId}: gateway returned no currency field (tranId and amount matched)`);
   }
 
   await markPaymentVerified(payment, verification);
@@ -1256,14 +1283,19 @@ async function handlePaymentSuccess(req, res) {
   }
 }
 
-async function handlePaymentFailure(req, res, status, label) {
+// forceJson: server-to-server callers (IPN) must always get a JSON body and a
+// real status code - a 302 redirect to the storefront would be meaningless to
+// the gateway and would hide the outcome from its retry logic.
+async function handlePaymentFailure(req, res, status, label, forceJson = false) {
   try {
     const tranId = req.body?.tran_id || req.query?.tran_id;
     if (!tranId) {
+      if (forceJson) return res.status(400).json({ success: false, message: "Missing transaction id" });
       return callbackResponse(req, res, { success: false, message: "Missing transaction id" }, "failed", 400);
     }
     const payment = await db.collection("payments").findOne({ tranId: String(tranId) });
     if (!payment) {
+      if (forceJson) return res.status(404).json({ success: false, message: "Transaction not found" });
       return callbackResponse(req, res, { success: false, message: "Transaction not found" }, "failed", 404);
     }
     // Never downgrade a verified or already-terminal payment
@@ -1279,14 +1311,17 @@ async function handlePaymentFailure(req, res, status, label) {
         }
       );
     }
+    const payload = { success: false, message: `Payment ${label}`, tranId };
+    if (forceJson) return res.status(200).json(payload);
     return callbackResponse(
       req, res,
-      { success: false, message: `Payment ${label}`, tranId },
+      payload,
       status === "Cancelled" ? "cancelled" : "failed",
       200
     );
   } catch (error) {
     console.error(`Payment ${label} callback error:`, error.message);
+    if (forceJson) return res.status(500).json({ success: false, message: "Callback error" });
     return callbackResponse(req, res, { success: false, message: "Callback error" }, "failed", 500);
   }
 }
@@ -1306,11 +1341,11 @@ async function handlePaymentIpn(req, res) {
     }
 
     if (status === "FAILED") {
-      await handlePaymentFailure(req, res, "Failed", "failed");
+      await handlePaymentFailure(req, res, "Failed", "failed", true);
       return;
     }
     if (status === "CANCELLED") {
-      await handlePaymentFailure(req, res, "Cancelled", "cancelled");
+      await handlePaymentFailure(req, res, "Cancelled", "cancelled", true);
       return;
     }
     if (valId) {
