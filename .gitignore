@@ -15,3 +15,6 @@ npm-debug.log*
 *.bak-*
 
 src/auth.js.backup
+
+# Stray shell-command leftovers (kept on disk, never committed)
+/erver
