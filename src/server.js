@@ -1460,9 +1460,22 @@ app.post("/api/payments", auth, allow("customer"), database,
 
 app.get("/api/payments", auth, database, async (req, res) => {
   try {
-    const filter = req.user.role === "customer"
-      ? { customerId: req.user.id }
-      : {};
+    let filter = {};
+    if (req.user.role === "customer") {
+      filter = { customerId: req.user.id };
+    } else if (req.user.role === "manager") {
+      // Managers only see payments of bookings they may manage (their own or
+      // unowned packages) - never another manager's bookings.
+      const foreignIds = await foreignPackageIdsFor(req.user);
+      const foreignBookings = foreignIds.length
+        ? await db.collection("bookings").find(
+            { packageId: { $in: foreignIds } },
+            { projection: { _id: 1 } }
+          ).toArray()
+        : [];
+      const foreignBookingIds = foreignBookings.map((b) => String(b._id));
+      filter = foreignBookingIds.length ? { bookingId: { $nin: foreignBookingIds } } : {};
+    }
     const data = await db.collection("payments").find(filter)
       .sort({ createdAt: -1 }).toArray();
 
@@ -1473,7 +1486,7 @@ app.get("/api/payments", auth, database, async (req, res) => {
     const bookings = bookingIds.length
       ? await db.collection("bookings").find(
           { _id: { $in: bookingIds.map((id) => new ObjectId(id)) } },
-          { projection: { event: 1, eventDate: 1, status: 1, paymentStatus: 1 } }
+          { projection: { packageName: 1, eventDate: 1, status: 1, paymentStatus: 1 } }
         ).toArray()
       : [];
     const byId = new Map(bookings.map((b) => [b._id.toString(), b]));
