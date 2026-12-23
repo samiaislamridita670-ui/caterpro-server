@@ -745,15 +745,50 @@ function allowedTransitions(from) {
   return BOOKING_TRANSITIONS[from] || BOOKING_STATUSES;
 }
 
+// Booking visibility follows package ownership: a manager may see and manage
+// bookings of packages they own plus the customer-facing unowned packages
+// (no managerId). Bookings of packages owned by OTHER managers are excluded.
+async function foreignPackageIdsFor(user) {
+  if (user.role !== "manager") return [];
+  const foreign = await db.collection("packages")
+    .find({ managerId: { $nin: [null, "", user.id] } }, { projection: { _id: 1 } })
+    .toArray();
+  return foreign.map((p) => String(p._id));
+}
+
+// True when the booking's package belongs to a different manager.
+async function isForeignToManager(user, booking) {
+  const foreignIds = await foreignPackageIdsFor(user);
+  return foreignIds.includes(String(booking.packageId));
+}
+
 app.post("/api/bookings", auth, allow("customer"), database,
   validateBody(bookingCreateSchema),
   async (req, res) => {
   try {
-    const { packageId, eventDate, guests, location, notes } = req.valid;
+    const { packageId, eventDate, guests, location, notes, requestId } = req.valid;
 
     const parsedDate = new Date(eventDate);
     if (Number.isNaN(parsedDate.getTime())) {
       return res.status(400).json({ message: "Invalid event date" });
+    }
+
+    const bookings = db.collection("bookings");
+
+    // Duplicate-submission guard #1: the client reuses one requestId per form
+    // session, so a double click or a resubmit after a lost response returns
+    // the booking that was already created instead of a second one. Scoped to
+    // the caller so a leaked key can never expose someone else's booking.
+    if (requestId) {
+      const existing = await bookings.findOne({ requestId, customerId: req.user.id });
+      if (existing) {
+        return res.status(200).json({
+          success: true,
+          duplicate: true,
+          message: "This booking was already submitted.",
+          data: existing
+        });
+      }
     }
 
     const [selectedPackage, customer] = await Promise.all([
@@ -845,9 +880,15 @@ app.post("/api/bookings", auth, allow("customer"), database,
 
 app.get("/api/bookings", auth, database, async (req, res) => {
   try {
-    const filter = req.user.role === "customer"
-      ? { customerId: req.user.id }
-      : {};
+    const filter = {};
+    if (req.user.role === "customer") {
+      filter.customerId = req.user.id;
+    } else if (req.user.role === "manager") {
+      // Managers see their own packages' bookings plus unowned ones - never
+      // another manager's bookings.
+      const foreignIds = await foreignPackageIdsFor(req.user);
+      if (foreignIds.length) filter.packageId = { $nin: foreignIds };
+    }
 
     if (req.query.status !== undefined && req.query.status !== "") {
       if (!BOOKING_STATUSES.includes(req.query.status)) {
@@ -922,6 +963,58 @@ app.get("/api/bookings", auth, database, async (req, res) => {
   }
 });
 
+// BOOKING DETAIL - the /booking/[id] page loads one booking here. Ownership
+// rules match the list view: customers only their own, managers only bookings
+// of their own or unowned packages, admins everything. Out-of-scope bookings
+// answer 404 so their existence is never leaked.
+app.get("/api/bookings/:id", auth, database, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid booking ID" });
+    }
+    const booking = await db.collection("bookings").findOne({
+      _id: new ObjectId(req.params.id)
+    });
+    if (!booking) return res.status(404).json({ message: "Booking not found" });
+
+    if (req.user.role === "customer" && String(booking.customerId) !== req.user.id) {
+      return res.status(404).json({ message: "Booking not found" });
+    }
+    if (req.user.role === "manager" && await isForeignToManager(req.user, booking)) {
+      return res.status(404).json({ message: "Booking not found" });
+    }
+
+    const [customer, pkg] = await Promise.all([
+      ObjectId.isValid(String(booking.customerId))
+        ? db.collection("users").findOne(
+            { _id: new ObjectId(String(booking.customerId)) },
+            { projection: { name: 1, email: 1, role: 1 } }
+          )
+        : null,
+      ObjectId.isValid(String(booking.packageId))
+        ? db.collection("packages").findOne(
+            { _id: new ObjectId(String(booking.packageId)) },
+            { projection: { name: 1, category: 1, price: 1, image: 1, managerId: 1 } }
+          )
+        : null
+    ]);
+
+    res.json({
+      success: true,
+      data: {
+        ...booking,
+        customer: customer ? { name: customer.name, email: customer.email } : null,
+        customerName: booking.customerName || customer?.name || "",
+        customerEmail: booking.customerEmail || customer?.email || "",
+        package: pkg || null,
+        packageName: booking.packageName || pkg?.name || ""
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
 app.patch("/api/bookings/:id/status", auth, allow("admin", "manager"), database,
   validateBody(z.object({ status: z.enum(BOOKING_STATUSES) })),
   async (req, res) => {
@@ -936,6 +1029,11 @@ app.patch("/api/bookings/:id/status", auth, allow("admin", "manager"), database,
       _id: new ObjectId(req.params.id)
     });
     if (!booking) return res.status(404).json({ message: "Booking not found" });
+
+    // Managers may only manage bookings of their own or unowned packages
+    if (req.user.role === "manager" && await isForeignToManager(req.user, booking)) {
+      return res.status(403).json({ message: "You can only manage bookings for your own packages" });
+    }
 
     const current = booking.status || "Pending";
     if (!allowedTransitions(current).includes(status)) {
@@ -956,6 +1054,43 @@ app.patch("/api/bookings/:id/status", auth, allow("admin", "manager"), database,
 
     if (!result.matchedCount) return res.status(404).json({ message: "Booking not found" });
     res.json({ success: true, message: "Booking status updated" });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// CUSTOMER CANCEL - the booking owner may cancel their own booking while it
+// is still Pending or Confirmed; admins may cancel any. Managers keep using
+// the status endpoint (already scoped to their packages).
+app.patch("/api/bookings/:id/cancel", auth, database, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid booking ID" });
+    }
+    const booking = await db.collection("bookings").findOne({
+      _id: new ObjectId(req.params.id)
+    });
+    if (!booking) return res.status(404).json({ message: "Booking not found" });
+
+    const isOwner = String(booking.customerId) === req.user.id;
+    if (!isOwner && req.user.role !== "admin") {
+      return res.status(404).json({ message: "Booking not found" });
+    }
+    if (!["Pending", "Confirmed"].includes(booking.status)) {
+      return res.status(400).json({
+        message: `A ${booking.status} booking cannot be cancelled`
+      });
+    }
+
+    const result = await db.collection("bookings").updateOne(
+      { _id: booking._id, status: { $in: ["Pending", "Confirmed"] } },
+      { $set: { status: "Cancelled", updatedAt: new Date() } }
+    );
+    if (!result.matchedCount) {
+      return res.status(409).json({ message: "Booking status changed, please refresh" });
+    }
+    const updated = await db.collection("bookings").findOne({ _id: booking._id });
+    res.json({ success: true, message: "Booking cancelled", data: updated });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
