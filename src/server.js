@@ -1551,7 +1551,7 @@ app.all("/api/payments/ipn", database, handlePaymentIpn);
 async function callGemini(systemInstruction, contents) {
   const apiKey = process.env.GEMINI_API_KEY;
   const models = (process.env.GEMINI_MODEL ||
-    "gemini-2.5-flash,gemini-2.0-flash,gemini-1.5-flash")
+    "gemini-3.5-flash-lite")
     .split(",")
     .map((m) => m.trim())
     .filter(Boolean);
@@ -2116,4 +2116,5 @@ connectDB().finally(() => {
     }
   });
 });
+
 
