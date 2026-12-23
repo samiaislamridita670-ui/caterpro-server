@@ -7,9 +7,12 @@
  *   ANY  /validator/api/validationserverAPI.php   -> transaction validation
  *
  * val_id conventions interpreted by the validator:
- *   VALID-<tranId>      -> { status: "VALID",  amount: stored amount }
- *   MISMATCH-<tranId>   -> { status: "VALID",  amount: stored amount + 1 }
- *   FAIL-<tranId>       -> { status: "FAILED" }
+ *   VALID-<tranId>       -> { status: "VALID",  amount: stored amount, BDT }
+ *   MISMATCH-<tranId>    -> { status: "VALID",  amount: stored amount + 1 }
+ *   FAIL-<tranId>        -> { status: "FAILED" }
+ *   CURRENCY-<tranId>    -> { status: "VALID",  correct amount, currency USD }
+ *   WRONGTRAN-<tranId>   -> { status: "VALID",  correct amount, foreign tran_id
+ *                                              (replay of another transaction)
  *
  * This is a test double - it is never used unless SSLCOMMERZ_BASE_URL points
  * at it (set only while running the test suite).
@@ -61,7 +64,7 @@ const server = http.createServer(async (req, res) => {
   // ---- Transaction validation (server-to-server) ----
   if (url.pathname === "/validator/api/validationserverAPI.php") {
     const valId = String(params.val_id || "");
-    const match = valId.match(/^(VALID|MISMATCH|FAIL)-(.+)$/);
+    const match = valId.match(/^(VALID|MISMATCH|FAIL|CURRENCY|WRONGTRAN)-(.+)$/);
     if (!match) return json(res, 200, { status: "FAILED", error: "Unknown val_id" });
 
     const [, kind, tranId] = match;
@@ -78,9 +81,10 @@ const server = http.createServer(async (req, res) => {
     }
     return json(res, 200, {
       status: "VALID",
-      tran_id: tranId,
+      // WRONGTRAN simulates a val_id belonging to a different transaction
+      tran_id: kind === "WRONGTRAN" ? `SOMEONE-ELSE-${tranId}` : tranId,
       amount: kind === "MISMATCH" ? amount + 1 : amount,
-      currency: "BDT",
+      currency: kind === "CURRENCY" ? "USD" : "BDT",
       bank_tran_id: `BANK${tranId}`,
       cardType: "VISA",
       bank_name: "Stub Test Bank",
