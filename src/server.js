@@ -577,8 +577,13 @@ app.get("/api/packages", optionalAuth, database, async (req, res) => {
       filter.managerId = req.user.id;
     }
 
-    if (category) filter.category = category;
-    if (search) filter.name = { $regex: String(search), $options: "i" };
+    if (category) filter.category = String(category);
+    if (search) {
+      // Escape regex metacharacters: a search like "(.*" must be literal text,
+      // never an invalid pattern that crashes the query.
+      const escaped = String(search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      filter.name = { $regex: escaped, $options: "i" };
+    }
 
     const sortOption = sort === "price-low"
       ? { price: 1 }
@@ -586,8 +591,14 @@ app.get("/api/packages", optionalAuth, database, async (req, res) => {
       ? { price: -1 }
       : { createdAt: -1 };
 
-    const currentPage = Math.max(1, Number(page));
-    const pageSize = Math.min(50, Math.max(1, Number(limit)));
+    // Query params arrive as strings (and may be garbage): clamp instead of
+    // letting NaN reach skip()/limit(), which would throw a 500.
+    const requestedPage = Number.parseInt(String(page), 10);
+    const requestedLimit = Number.parseInt(String(limit), 10);
+    const currentPage = Number.isFinite(requestedPage) && requestedPage > 1 ? requestedPage : 1;
+    const pageSize = Number.isFinite(requestedLimit) && requestedLimit > 0
+      ? Math.min(50, requestedLimit)
+      : 9;
 
     const [items, total] = await Promise.all([
       db.collection("packages")
