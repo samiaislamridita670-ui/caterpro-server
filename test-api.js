@@ -60,6 +60,10 @@ async function main() {
   let adminId = null;
   let usedExistingPackageId = null;
   let usedExistingPackagePrice = null;
+  // Set by the manager-scoping test, reused by the analytics cross-check
+  let scopeManager = null;
+  let scopeBookingAId = null;
+  let scopeBookingBId = null;
 
   try {
     // ---------- 1. MongoDB connection ----------
@@ -362,6 +366,82 @@ async function main() {
       record("13. Unauthorized access rejection", true, "401/403 on anonymous, garbage and customer tokens");
     } catch (e) { record("13. Unauthorized access rejection", false, e.message); }
 
+    // ---------- 14. Duplicate booking submission prevention ----------
+    try {
+      assert(usedExistingPackageId, "no package available for the duplicate probe");
+
+      const dupBody = {
+        packageId: usedExistingPackageId,
+        eventDate: "2027-11-11",
+        guests: 12,
+        location: "Duplicate Test Hall",
+        notes: "duplicate submission probe",
+        requestId: `dup-${RUN_ID}-1`
+      };
+
+      const first = await api("/api/bookings", {
+        method: "POST", token: customerToken, body: dupBody, expect: 201
+      });
+      const firstId = String(first.data.data._id);
+      assert(first.data.data.requestId === dupBody.requestId, "requestId not stored on the booking");
+      assert(first.data.data.totalPrice === usedExistingPackagePrice * 12,
+             "duplicate probe total not calculated server-side");
+
+      // Same idempotency key -> the SAME booking, no second document
+      const second = await api("/api/bookings", {
+        method: "POST", token: customerToken, body: dupBody, expect: 200
+      });
+      assert(second.data.duplicate === true, "replay with the same requestId was not flagged");
+      assert(String(second.data.data._id) === firstId, "replay returned a different booking");
+
+      // Identical content without a key (raw API caller) -> window dedup
+      const { requestId: _ignored, ...noKey } = dupBody;
+      const third = await api("/api/bookings", {
+        method: "POST", token: customerToken, body: noKey, expect: 200
+      });
+      assert(third.data.duplicate === true, "identical re-submit without requestId was not deduped");
+      assert(String(third.data.data._id) === firstId, "identical re-submit created a second booking");
+
+      // A genuinely different event must still go through
+      const different = await api("/api/bookings", {
+        method: "POST", token: customerToken,
+        body: { ...noKey, eventDate: "2027-12-12" }, expect: 201
+      });
+      assert(String(different.data.data._id) !== firstId, "a different event was blocked as a duplicate");
+
+      const list = await api("/api/bookings", { token: customerToken, expect: 200 });
+      const hall = list.data.data.filter((b) => b.location === "Duplicate Test Hall");
+      assert(hall.length === 2, `expected 2 bookings at Duplicate Test Hall, found ${hall.length}`);
+
+      // Malformed idempotency keys are rejected up front
+      const badKey = await api("/api/bookings", {
+        method: "POST", token: customerToken,
+        body: { ...noKey, requestId: "bad key with spaces!" }, expect: 400
+      });
+      assert(badKey.status === 400, "malformed requestId accepted");
+
+      // A requestId belonging to ANOTHER customer must never return their
+      // booking (ownership check) - it is a conflict, not a lookup.
+      const other = await api("/api/auth/register", {
+        method: "POST",
+        body: {
+          name: "API Test Second Customer",
+          email: `${RUN_ID}-second@example.test`,
+          password: "TestPass@123"
+        },
+        expect: 201
+      });
+      const foreign = await api("/api/bookings", {
+        method: "POST", token: other.data.token, body: dupBody
+      });
+      assert(foreign.status === 409,
+             `foreign requestId answered ${foreign.status} instead of 409`);
+      assert(!foreign.data?.data, "foreign requestId leaked the other booking");
+
+      record("14. Duplicate booking prevention", true,
+        "requestId idempotency + window dedup, foreign key 409, different event allowed, bad key 400");
+    } catch (e) { record("14. Duplicate booking prevention", false, e.message); }
+
     // ---------- Extra: BetterAuth session management ----------
     try {
       // Native BetterAuth endpoint (mounted handler) issues a session token
@@ -489,9 +569,18 @@ async function main() {
         const mmVal = await postForm("/api/payments/success?format=json", { tran_id: tranId3, val_id: `MISMATCH-${tranId3}` });
         assert(mmVal.success === false, "amount mismatch accepted");
 
+        // Verified currency mismatch -> must NOT be marked paid
+        const curVal = await postForm("/api/payments/success?format=json", { tran_id: tranId3, val_id: `CURRENCY-${tranId3}` });
+        assert(curVal.success === false, "currency mismatch accepted");
+
+        // val_id replayed from a DIFFERENT transaction -> must NOT be marked paid
+        const replayVal = await postForm("/api/payments/success?format=json", { tran_id: tranId3, val_id: `WRONGTRAN-${tranId3}` });
+        assert(replayVal.success === false, "replayed transaction id accepted");
+
         let listNow = await api("/api/payments", { token: customerToken, expect: 200 });
         let record3 = listNow.data.data.find((p) => p.tranId === tranId3);
-        assert(record3 && record3.status !== "Paid", "payment marked paid without valid verification");
+        assert(record3 && record3.status !== "Paid",
+               "payment marked paid without a matching, valid verification");
 
         // VALID verification -> paid, transaction ids stored, booking updated
         const goodVal = await postForm("/api/payments/success?format=json", { tran_id: tranId3, val_id: `VALID-${tranId3}` });
@@ -513,6 +602,28 @@ async function main() {
         // IPN for an already-verified payment is a no-op
         const ipn = await postForm("/api/payments/ipn", { tran_id: tranId3, val_id: `VALID-${tranId3}`, status: "VALID" });
         assert(ipn.success === true, `IPN rejected: ${JSON.stringify(ipn)}`);
+
+        // IPN reporting a FAILED transaction must answer JSON with a real
+        // status code - a 302 redirect to the storefront would be meaningless
+        // to the gateway (and would have thrown when parsed as JSON above).
+        const ipnFailRes = await fetch(`${BASE}/api/payments/ipn`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ tran_id: tranId, status: "FAILED" }).toString()
+        });
+        assert(ipnFailRes.status === 200, `IPN FAILED answered ${ipnFailRes.status}`);
+        assert(String(ipnFailRes.headers.get("content-type") || "").includes("application/json"),
+               "IPN FAILED did not answer application/json");
+        const ipnFail = await ipnFailRes.json();
+        assert(ipnFail.success === false, "IPN FAILED reported success");
+
+        // IPN with an unknown transaction is a clean 404, not a crash
+        const ipnUnknown = await fetch(`${BASE}/api/payments/ipn`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ tran_id: "NO-SUCH-TRAN", status: "VALID", val_id: "x" }).toString()
+        });
+        assert(ipnUnknown.status === 404, `IPN unknown tran answered ${ipnUnknown.status}`);
 
         const finalList = await api("/api/payments", { token: customerToken, expect: 200 });
         const paidForBooking = finalList.data.data.filter(
@@ -684,6 +795,351 @@ async function main() {
       // best-effort cleanup of these temp docs is handled below by id
       if (!created.managerPkgId && managerPkgId) created.managerPkgId = managerPkgId;
     }
+
+    // ---------- 15. Booking detail endpoint + ownership ----------
+    try {
+      assert(created.bookingId, "no booking available for the detail test");
+
+      // The owner reads their own booking with full enrichment
+      const mine = await api(`/api/bookings/${created.bookingId}`, {
+        token: customerToken, expect: 200
+      });
+      assert(String(mine.data.data._id) === created.bookingId, "wrong booking returned");
+      assert(mine.data.data.customer && mine.data.data.customer.email === TEMP_EMAIL,
+             "customer details not enriched");
+      assert(mine.data.data.package && mine.data.data.package.name,
+             "package details not enriched");
+      assert(mine.data.data.status === "Completed", `status is ${mine.data.data.status}`);
+
+      // Admins can read any booking
+      await api(`/api/bookings/${created.bookingId}`, { token: adminToken, expect: 200 });
+
+      // Another customer gets 404 - existence must never leak
+      const stranger = await api("/api/auth/register", {
+        method: "POST",
+        body: {
+          name: "API Test Stranger",
+          email: `${RUN_ID}-stranger@example.test`,
+          password: "TestPass@123"
+        },
+        expect: 201
+      });
+      const foreign = await api(`/api/bookings/${created.bookingId}`, {
+        token: stranger.data.token
+      });
+      assert(foreign.status === 404, `foreign customer read a booking: ${foreign.status}`);
+
+      // Malformed and anonymous requests are rejected up front
+      const badId = await api("/api/bookings/not-an-id", { token: adminToken });
+      assert(badId.status === 400, `invalid id answered ${badId.status}`);
+      const anon = await api(`/api/bookings/${created.bookingId}`);
+      assert(anon.status === 401, `anonymous read answered ${anon.status}`);
+
+      const missing = await api("/api/bookings/000000000000000000000000", {
+        token: adminToken
+      });
+      assert(missing.status === 404, `unknown id answered ${missing.status}`);
+
+      record("15. Booking detail endpoint", true,
+        "owner/admin 200 with enrichment, foreign 404, bad id 400, anon 401");
+    } catch (e) { record("15. Booking detail endpoint", false, e.message); }
+
+    // ---------- 16. Manager booking & payment scoping ----------
+    try {
+      // Two managers, each owning one package
+      const mkManager = async (tag) => {
+        const reg = await api("/api/auth/register", {
+          method: "POST",
+          body: {
+            name: `API Test ${tag}`,
+            email: `${RUN_ID}-${tag}@example.test`,
+            password: "TestPass@123"
+          },
+          expect: 201
+        });
+        await api(`/api/admin/users/${String(reg.data.user.id)}/role`, {
+          method: "PATCH", token: adminToken, body: { role: "manager" }, expect: 200
+        });
+        const login = await api("/api/auth/login", {
+          method: "POST",
+          body: { email: `${RUN_ID}-${tag}@example.test`, password: "TestPass@123" },
+          expect: 200
+        });
+        assert(login.data.user.role === "manager", `role is ${login.data.user.role}`);
+        const pkg = await api("/api/packages", {
+          method: "POST", token: login.data.token,
+          body: {
+            name: `${RUN_ID} ${tag} Package`,
+            category: "Other",
+            price: 111,
+            description: "scoping probe",
+            menu: []
+          },
+          expect: 201
+        });
+        return {
+          userId: String(reg.data.user.id),
+          token: login.data.token,
+          packageId: String(pkg.data.data._id)
+        };
+      };
+
+      const mgrA = await mkManager("mgra");
+      const mgrB = await mkManager("mgrb");
+      scopeManager = mgrA;
+
+      // The shared customer books BOTH packages
+      const bA = await api("/api/bookings", {
+        method: "POST", token: customerToken,
+        body: {
+          packageId: mgrA.packageId,
+          eventDate: "2028-01-01",
+          guests: 4,
+          location: `${RUN_ID} Hall A`,
+          notes: "scoping probe A"
+        },
+        expect: 201
+      });
+      scopeBookingAId = String(bA.data.data._id);
+      const bB = await api("/api/bookings", {
+        method: "POST", token: customerToken,
+        body: {
+          packageId: mgrB.packageId,
+          eventDate: "2028-02-02",
+          guests: 6,
+          location: `${RUN_ID} Hall B`,
+          notes: "scoping probe B"
+        },
+        expect: 201
+      });
+      scopeBookingBId = String(bB.data.data._id);
+
+      // A payment exists on manager B's booking (inserted directly; the
+      // cleanup below removes payments that reference this run's bookings)
+      const payClient = new MongoClient(process.env.MONGODB_URI);
+      await payClient.connect();
+      await payClient.db().collection("payments").insertOne({
+        bookingId: scopeBookingBId,
+        customerId: created.customerId,
+        amount: 666,
+        status: "Initiated",
+        method: "test",
+        createdAt: new Date()
+      });
+      await payClient.close();
+
+      // Manager A: sees A's booking, never B's
+      const listA = await api("/api/bookings", { token: mgrA.token, expect: 200 });
+      const idsA = listA.data.data.map((b) => String(b._id));
+      assert(idsA.includes(scopeBookingAId), "manager A cannot see own-package booking");
+      assert(!idsA.includes(scopeBookingBId), "manager A sees another manager's booking");
+
+      const detailA = await api(`/api/bookings/${scopeBookingAId}`, {
+        token: mgrA.token, expect: 200
+      });
+      assert(String(detailA.data.data._id) === scopeBookingAId, "detail returned wrong booking");
+      const detailForeign = await api(`/api/bookings/${scopeBookingBId}`, {
+        token: mgrA.token
+      });
+      assert(detailForeign.status === 404,
+             `manager A read a foreign booking: ${detailForeign.status}`);
+
+      const patchForeign = await api(`/api/bookings/${scopeBookingBId}/status`, {
+        method: "PATCH", token: mgrA.token, body: { status: "Confirmed" }
+      });
+      assert(patchForeign.status === 403,
+             `manager A changed a foreign booking: ${patchForeign.status}`);
+
+      // Manager B: full access to B's booking, never A's
+      const listB = await api("/api/bookings", { token: mgrB.token, expect: 200 });
+      const idsB = listB.data.data.map((b) => String(b._id));
+      assert(idsB.includes(scopeBookingBId), "manager B cannot see own-package booking");
+      assert(!idsB.includes(scopeBookingAId), "manager B sees another manager's booking");
+      const patchOwn = await api(`/api/bookings/${scopeBookingBId}/status`, {
+        method: "PATCH", token: mgrB.token, body: { status: "Confirmed" }, expect: 200
+      });
+      assert(patchOwn.data.success, "manager B could not manage own booking");
+
+      // Payments scoping: A never sees B's payment; B and the admin do
+      const payA = await api("/api/payments", { token: mgrA.token, expect: 200 });
+      assert(!payA.data.data.some((p) => String(p.bookingId) === scopeBookingBId),
+             "manager A sees a foreign payment");
+      const payB = await api("/api/payments", { token: mgrB.token, expect: 200 });
+      assert(payB.data.data.some((p) => String(p.bookingId) === scopeBookingBId),
+             "manager B misses own payment");
+      const payAdmin = await api("/api/payments", { token: adminToken, expect: 200 });
+      assert(payAdmin.data.data.some((p) => String(p.bookingId) === scopeBookingBId),
+             "admin misses a payment");
+
+      // Control: the customer still sees both of their own bookings
+      const custList = await api("/api/bookings", { token: customerToken, expect: 200 });
+      const custIds = custList.data.data.map((b) => String(b._id));
+      assert(custIds.includes(scopeBookingAId) && custIds.includes(scopeBookingBId),
+             "customer lost own bookings");
+
+      record("16. Manager booking & payment scoping", true,
+        "own/unowned visible, foreign hidden across list, detail, status and payments");
+    } catch (e) { record("16. Manager booking & payment scoping", false, e.message); }
+
+    // ---------- 17. Login error statuses (never a 500) ----------
+    try {
+      const bad = await api("/api/auth/login", {
+        method: "POST",
+        body: { email: ADMIN_EMAIL, password: "definitely-wrong-1" }
+      });
+      assert(bad.status === 401,
+             `wrong password answered ${bad.status} (expected 401, never 500)`);
+
+      const unknown = await api("/api/auth/login", {
+        method: "POST",
+        body: { email: `no-such-user-${RUN_ID}@example.test`, password: "TestPass@123" }
+      });
+      assert(unknown.status === 401, `unknown email answered ${unknown.status}`);
+
+      // The native BetterAuth endpoint must map its string statuses too
+      const nativeBad = await api("/api/auth/sign-in/email", {
+        method: "POST",
+        body: { email: ADMIN_EMAIL, password: "definitely-wrong-1" },
+        origin: process.env.CLIENT_URL || "http://localhost:3000"
+      });
+      assert(nativeBad.status === 401,
+             `native sign-in answered ${nativeBad.status} (expected 401)`);
+
+      // The real admin credentials still work end to end
+      const good = await api("/api/auth/login", {
+        method: "POST",
+        body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
+        expect: 200
+      });
+      assert(good.data.user.role === "admin", "admin login broke");
+
+      record("17. Login error statuses", true,
+        "wrong password/unknown email -> 401 (custom + native), admin login 200");
+    } catch (e) { record("17. Login error statuses", false, e.message); }
+
+    // ---------- 18. Customer booking cancellation ----------
+    try {
+      const bk = await api("/api/bookings", {
+        method: "POST", token: customerToken,
+        body: {
+          packageId: usedExistingPackageId,
+          eventDate: "2028-03-03",
+          guests: 3,
+          location: `${RUN_ID} Cancel Hall`,
+          notes: "cancel probe"
+        },
+        expect: 201
+      });
+      const cancelId = String(bk.data.data._id);
+
+      const anon = await api(`/api/bookings/${cancelId}/cancel`, { method: "PATCH" });
+      assert(anon.status === 401, `anonymous cancel answered ${anon.status}`);
+      const badId = await api("/api/bookings/not-an-id/cancel", {
+        method: "PATCH", token: customerToken
+      });
+      assert(badId.status === 400, `invalid id answered ${badId.status}`);
+
+      // Another customer cannot cancel someone else's booking (404, no leak)
+      const other = await api("/api/auth/register", {
+        method: "POST",
+        body: {
+          name: "API Test Canceller",
+          email: `${RUN_ID}-cancel@example.test`,
+          password: "TestPass@123"
+        },
+        expect: 201
+      });
+      const foreign = await api(`/api/bookings/${cancelId}/cancel`, {
+        method: "PATCH", token: other.data.token
+      });
+      assert(foreign.status === 404, `foreign cancel answered ${foreign.status}`);
+
+      // The owner cancels their Pending booking
+      const cancelled = await api(`/api/bookings/${cancelId}/cancel`, {
+        method: "PATCH", token: customerToken, expect: 200
+      });
+      assert(cancelled.data.data.status === "Cancelled",
+             `status after cancel: ${cancelled.data.data.status}`);
+
+      // Terminal states stay terminal
+      const again = await api(`/api/bookings/${cancelId}/cancel`, {
+        method: "PATCH", token: customerToken
+      });
+      assert(again.status === 400, `re-cancel answered ${again.status}`);
+      const completed = await api(`/api/bookings/${created.bookingId}/cancel`, {
+        method: "PATCH", token: customerToken
+      });
+      assert(completed.status === 400, `completed cancel answered ${completed.status}`);
+
+      record("18. Customer booking cancellation", true,
+        "owner cancels Pending, foreign 404, anon 401, terminal 400");
+    } catch (e) { record("18. Customer booking cancellation", false, e.message); }
+
+    // ---------- 19. Analytics aggregation checks ----------
+    try {
+      const a = await api("/api/admin/analytics", { token: adminToken, expect: 200 });
+      const d = a.data.data;
+
+      assert(Array.isArray(d.statusDistribution), "statusDistribution missing");
+      const distTotal = d.statusDistribution.reduce((sum, r) => sum + r.count, 0);
+      assert(distTotal === d.bookings,
+             `statusDistribution total ${distTotal} != bookings ${d.bookings}`);
+      assert(Array.isArray(d.monthlyRevenue), "monthlyRevenue missing");
+      assert(Array.isArray(d.popularPackages) &&
+             d.popularPackages.every((p) => typeof p.name === "string" && Number.isFinite(p.bookings)),
+             "popularPackages malformed");
+      assert(Array.isArray(d.managerStats), "managerStats missing");
+      assert(Number.isFinite(d.completedAwaitingPayment), "completedAwaitingPayment missing");
+
+      // Revenue must equal the sum of Paid payments reported by the API
+      const pays = await api("/api/payments", { token: adminToken, expect: 200 });
+      const paidSum = pays.data.data
+        .filter((p) => p.status === "Paid")
+        .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+      assert(Math.abs(paidSum - d.revenue) < 0.01,
+             `revenue ${d.revenue} != paid payments sum ${paidSum}`);
+
+      // Manager analytics must match exactly what that manager can list
+      assert(scopeManager, "manager-scoping test did not run");
+      const m = await api("/api/analytics/manager", {
+        token: scopeManager.token, expect: 200
+      });
+      const md = m.data.data;
+      assert(md.scope === "manager", `scope is ${md.scope}`);
+      const mList = await api("/api/bookings", { token: scopeManager.token, expect: 200 });
+      assert(md.bookings === mList.data.data.length,
+             `manager analytics ${md.bookings} != list ${mList.data.data.length}`);
+      const mDist = md.statusDistribution.reduce((sum, r) => sum + r.count, 0);
+      assert(mDist === md.bookings, `manager statusDistribution ${mDist} != ${md.bookings}`);
+
+      // Customers are locked out of analytics
+      const denied = await api("/api/analytics/manager", { token: customerToken });
+      assert(denied.status === 403, `customer analytics answered ${denied.status}`);
+
+      record("19. Analytics aggregation checks", true,
+        `distribution sums match bookings, revenue cross-check OK, manager scope == list (${md.bookings})`);
+    } catch (e) { record("19. Analytics aggregation checks", false, e.message); }
+
+    // ---------- 20. Query parameter validation ----------
+    try {
+      const badPage = await api("/api/packages?page=-1", { expect: 200 });
+      assert(badPage.data.pagination.page === 1,
+             `negative page not clamped: ${badPage.data.pagination.page}`);
+      const badLimit = await api("/api/packages?limit=abc", { expect: 200 });
+      assert(badLimit.data.pagination.limit > 0 && badLimit.data.pagination.limit <= 50,
+             `garbage limit not sanitized: ${badLimit.data.pagination.limit}`);
+      const hugeLimit = await api("/api/packages?limit=100000", { expect: 200 });
+      assert(hugeLimit.data.pagination.limit <= 50, "huge limit not clamped");
+      const badSearch = await api("/api/packages?search=(.*", { expect: 200 });
+      assert(Array.isArray(badSearch.data.data), "regex metacharacters crashed package search");
+      const badBookingSearch = await api("/api/bookings?search=[", {
+        token: adminToken, expect: 200
+      });
+      assert(Array.isArray(badBookingSearch.data.data), "regex metacharacters crashed booking search");
+
+      record("20. Query parameter validation", true,
+        "page/limit clamped, regex metacharacters treated literally");
+    } catch (e) { record("20. Query parameter validation", false, e.message); }
   } finally {
     // ---------- Cleanup: only records created by this run ----------
     const client = new MongoClient(process.env.MONGODB_URI);
