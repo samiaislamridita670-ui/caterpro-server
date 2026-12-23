@@ -4,7 +4,7 @@ const express = require("express");
 const cors = require("cors");
 const { z } = require("zod");
 const { MongoClient, ObjectId } = require("mongodb");
-const { createAuth } = require("./auth");
+const { createAuth, verifyPassword } = require("./auth");
 const { toNodeHandler } = require("better-auth/node");
 
 const app = express();
@@ -277,6 +277,31 @@ function allow(...roles) {
   };
 }
 
+// BetterAuth throws APIError with a STRING status ("UNAUTHORIZED", "FORBIDDEN",
+// ...). Numeric comparisons like `status >= 400` are false for those strings,
+// so authentication failures used to fall through to a generic 500. Normalize
+// to a numeric HTTP code (or null when the error is not an auth error).
+function authStatusOf(error) {
+  const raw = error?.status ?? error?.statusCode;
+  if (typeof raw === "number" && raw >= 400 && raw < 600) return raw;
+  const byName = {
+    UNAUTHORIZED: 401,
+    INVALID_EMAIL_OR_PASSWORD: 401,
+    USER_NOT_FOUND: 401,
+    EMAIL_NOT_FOUND: 401,
+    INVALID_PASSWORD: 400,
+    BAD_REQUEST: 400,
+    VALIDATION_ERROR: 400,
+    FORBIDDEN: 403,
+    EMAIL_NOT_VERIFIED: 403,
+    NOT_FOUND: 404,
+    CONFLICT: 409,
+    EMAIL_ALREADY_EXISTS: 409,
+    TOO_MANY_REQUESTS: 429
+  };
+  return byName[String(raw || "").toUpperCase()] || null;
+}
+
 // Decodes the session when present but never rejects anonymous visitors.
 // Used by public routes that behave differently for privileged users.
 async function optionalAuth(req, res, next) {
@@ -357,7 +382,7 @@ app.post("/api/auth/register", registerLimiter, validateBody(registerSchema), da
       }
     });
   } catch (error) {
-    const status = error?.status || error?.statusCode;
+    const status = authStatusOf(error);
     if (status === 409 || /already exists|EMAIL_ALREADY_EXISTS/i.test(String(error?.message || ""))) {
       return res.status(409).json({ message: "Email already registered" });
     }
@@ -376,10 +401,7 @@ app.post("/api/auth/login", loginLimiter, validateBody(loginSchema), database, a
 
     const { email, password } = req.valid;
     const normalizedEmail = String(email).toLowerCase();
-    const existing = await db.collection("users").findOne(
-      { email: normalizedEmail },
-      { projection: { name: 1, email: 1, role: 1, active: 1 } }
-    );
+    const existing = await db.collection("users").findOne({ email: normalizedEmail });
 
     if (!existing) {
       return res.status(401).json({ message: "Invalid email or password" });
@@ -390,18 +412,48 @@ app.post("/api/auth/login", loginLimiter, validateBody(loginSchema), database, a
       });
     }
 
-    // Verify credentials through BetterAuth (creates a DB-backed session)
-    const result = await authApi.api.signInEmail({
-      body: { email: normalizedEmail, password: String(password) }
-    });
+    // Verify credentials through BetterAuth (creates a DB-backed session).
+    // Legacy accounts (seeded users) keep the scrypt hash in users.salt/users.hash
+    // and may have no BetterAuth credential record, or one with a stale
+    // password. When the password matches the legacy hash, migrate the account
+    // record to the "<salt>:<hash>" format BetterAuth verifies and retry once.
+    let result;
+    try {
+      result = await authApi.api.signInEmail({
+        body: { email: normalizedEmail, password: String(password) }
+      });
+    } catch (authError) {
+      const legacyMatch = existing.salt && existing.hash &&
+        verifyPassword({ hash: `${existing.salt}:${existing.hash}`, password: String(password) });
+      if (!legacyMatch) throw authError;
+
+      await db.collection("accounts").updateOne(
+        { userId: existing._id, providerId: "credential" },
+        {
+          $set: { password: `${existing.salt}:${existing.hash}` },
+          $setOnInsert: {
+            accountId: String(existing._id),
+            providerId: "credential",
+            scope: "",
+            createdAt: new Date()
+          }
+        },
+        { upsert: true }
+      );
+      result = await authApi.api.signInEmail({
+        body: { email: normalizedEmail, password: String(password) }
+      });
+    }
 
     res.json({ success: true, token: result.token, user: safeUser(existing) });
   } catch (error) {
-    const status = error?.status || error?.statusCode;
-    if (status === 401 || status === 400) {
+    const status = authStatusOf(error);
+    // Credential failures must never surface as 500: the login form shows
+    // "Invalid email or password" for anything in the 401/400 family.
+    if (status === 401 || status === 400 || status === 404) {
       return res.status(401).json({ message: "Invalid email or password" });
     }
-    if (status && status >= 400 && status < 500) {
+    if (status) {
       return res.status(status).json({ message: error?.body?.message || error?.message || "Login failed" });
     }
     console.error("Login error:", error);
