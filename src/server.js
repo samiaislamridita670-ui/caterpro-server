@@ -1700,10 +1700,107 @@ app.post("/api/assistant/chat", assistantLimiter, validateBody(assistantSchema),
   }
 });
 
+// ---------- Analytics aggregations (real data, computed in MongoDB) ----------
+// Each helper runs an aggregation pipeline on the backend; nothing is
+// estimated on the client. `match` scopes the pipeline (admin = all docs,
+// manager = own + unowned package bookings).
+
+const PACKAGE_LOOKUP = {
+  from: "packages",
+  let: { pid: "$packageId" },
+  pipeline: [
+    // bookings.packageId is a STRING while packages._id is an ObjectId, so the
+    // comparison converts the package id instead of the booking field (which
+    // could be malformed and throw).
+    { $match: { $expr: { $eq: [{ $toString: "$_id" }, "$$pid"] } } },
+    { $project: { name: 1, category: 1, managerId: 1 } }
+  ],
+  as: "pkg"
+};
+
+async function aggStatusDistribution(match) {
+  return db.collection("bookings").aggregate([
+    { $match: match },
+    { $group: { _id: "$status", count: { $sum: 1 } } },
+    { $sort: { count: -1 } }
+  ]).toArray();
+}
+
+async function aggMonthlyRevenue(paymentMatch) {
+  return db.collection("payments").aggregate([
+    { $match: paymentMatch },
+    { $group: {
+        _id: { year: { $year: "$createdAt" }, month: { $month: "$createdAt" } },
+        revenue: { $sum: { $ifNull: ["$amount", 0] } },
+        payments: { $sum: 1 }
+      } },
+    { $sort: { "_id.year": 1, "_id.month": 1 } }
+  ]).toArray();
+}
+
+async function aggPopularPackages(match, limit = 5) {
+  return db.collection("bookings").aggregate([
+    { $match: match },
+    { $group: {
+        _id: "$packageId",
+        bookings: { $sum: 1 },
+        revenue: { $sum: { $ifNull: ["$totalPrice", 0] } }
+      } },
+    { $lookup: PACKAGE_LOOKUP },
+    { $unwind: { path: "$pkg", preserveNullAndEmptyArrays: true } },
+    { $project: {
+        packageId: "$_id",
+        name: { $ifNull: ["$pkg.name", "Deleted package"] },
+        category: { $ifNull: ["$pkg.category", ""] },
+        bookings: 1,
+        revenue: 1
+      } },
+    { $sort: { bookings: -1, revenue: -1 } },
+    { $limit: limit }
+  ]).toArray();
+}
+
+async function aggManagerTotals(match) {
+  return db.collection("bookings").aggregate([
+    { $match: match },
+    { $lookup: PACKAGE_LOOKUP },
+    { $unwind: { path: "$pkg", preserveNullAndEmptyArrays: true } },
+    { $group: {
+        _id: { $ifNull: ["$pkg.managerId", "unowned"] },
+        bookings: { $sum: 1 },
+        revenue: { $sum: { $ifNull: ["$totalPrice", 0] } },
+        completed: { $sum: { $cond: [{ $eq: ["$status", "Completed"] }, 1, 0] } },
+        pending: { $sum: { $cond: [{ $eq: ["$status", "Pending"] }, 1, 0] } }
+      } },
+    { $sort: { bookings: -1 } }
+  ]).toArray();
+}
+
+async function aggBookingTotals(match) {
+  const rows = await db.collection("bookings").aggregate([
+    { $match: match },
+    { $group: {
+        _id: null,
+        bookings: { $sum: 1 },
+        value: { $sum: { $ifNull: ["$totalPrice", 0] } },
+        completed: { $sum: { $cond: [{ $eq: ["$status", "Completed"] }, 1, 0] } },
+        completedAwaitingPayment: { $sum: { $cond: [
+          { $and: [
+            { $eq: ["$status", "Completed"] },
+            { $ne: ["$paymentStatus", "Paid"] }
+          ] }, 1, 0
+        ] } }
+      } }
+  ]).toArray();
+  return rows[0] || { bookings: 0, value: 0, completed: 0, completedAwaitingPayment: 0 };
+}
+
 // ADMIN: overview analytics
 app.get("/api/admin/analytics", auth, allow("admin"), database, async (req, res) => {
   try {
-    const [roleCounts, packages, activePackages, bookings, payments] = await Promise.all([
+    const [roleCounts, packages, activePackages, bookings, payments,
+           statusDistribution, monthlyRevenue, popularPackages, managerTotals,
+           bookingTotals] = await Promise.all([
       db.collection("users").aggregate([
         { $group: { _id: "$role", count: { $sum: 1 } } }
       ]).toArray(),
@@ -1713,7 +1810,12 @@ app.get("/api/admin/analytics", auth, allow("admin"), database, async (req, res)
         {},
         { projection: { status: 1, totalPrice: 1, createdAt: 1 } }
       ).sort({ createdAt: -1 }).toArray(),
-      db.collection("payments").find().toArray()
+      db.collection("payments").find().toArray(),
+      aggStatusDistribution({}),
+      aggMonthlyRevenue({ status: "Paid" }),
+      aggPopularPackages({}, 5),
+      aggManagerTotals({}),
+      aggBookingTotals({})
     ]);
 
     const countOf = (role) =>
@@ -1732,6 +1834,30 @@ app.get("/api/admin/analytics", auth, allow("admin"), database, async (req, res)
       .filter((b) => b.status === "Pending")
       .reduce((sum, b) => sum + Number(b.totalPrice || 0), 0);
 
+    // Per-manager totals: join manager ids to user names (null = unowned)
+    const managerIds = managerTotals
+      .map((m) => m._id)
+      .filter((id) => id !== "unowned" && ObjectId.isValid(String(id)));
+    const managers = managerIds.length
+      ? await db.collection("users").find(
+          { _id: { $in: managerIds.map((id) => new ObjectId(String(id))) } },
+          { projection: { name: 1, email: 1 } }
+        ).toArray()
+      : [];
+    const managerById = new Map(managers.map((m) => [m._id.toString(), m]));
+    const perManager = managerTotals.map((m) => ({
+      managerId: m._id === "unowned" ? null : String(m._id),
+      manager: m._id === "unowned"
+        ? null
+        : (managerById.get(String(m._id))
+            ? { name: managerById.get(String(m._id)).name, email: managerById.get(String(m._id)).email }
+            : null),
+      bookings: m.bookings,
+      revenue: m.revenue,
+      completed: m.completed,
+      pending: m.pending
+    }));
+
     res.json({
       success: true,
       data: {
@@ -1743,12 +1869,66 @@ app.get("/api/admin/analytics", auth, allow("admin"), database, async (req, res)
         activePackages,
         bookings: bookings.length,
         bookingsByStatus,
+        statusDistribution,
         pendingBookings: bookingsByStatus.Pending || 0,
         pendingValue,
         revenue,
+        monthlyRevenue,
+        popularPackages,
+        managerStats: perManager,
+        completedBookings: bookingTotals.completed,
+        completedAwaitingPayment: bookingTotals.completedAwaitingPayment,
         payments: payments.length,
         paidPayments: paidPayments.length,
         recentBookings: bookings.slice(0, 5)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// MANAGER: analytics scoped to the bookings this manager may manage
+// (own packages + customer-facing unowned packages). Admins may call it too
+// and see everything.
+app.get("/api/analytics/manager", auth, allow("admin", "manager"), database, async (req, res) => {
+  try {
+    const match = {};
+    if (req.user.role === "manager") {
+      const foreignIds = await foreignPackageIdsFor(req.user);
+      if (foreignIds.length) match.packageId = { $nin: foreignIds };
+    }
+
+    const [statusDistribution, popularPackages, totals, ownedPackages] = await Promise.all([
+      aggStatusDistribution(match),
+      aggPopularPackages(match, 5),
+      aggBookingTotals(match),
+      req.user.role === "manager"
+        ? db.collection("packages").countDocuments({ managerId: req.user.id })
+        : db.collection("packages").countDocuments()
+    ]);
+
+    // Monthly revenue from the Paid payments of the scoped bookings
+    const scopedIds = (await db.collection("bookings")
+      .find(match, { projection: { _id: 1 } })
+      .toArray())
+      .map((b) => String(b._id));
+    const monthlyRevenue = scopedIds.length
+      ? await aggMonthlyRevenue({ status: "Paid", bookingId: { $in: scopedIds } })
+      : [];
+
+    res.json({
+      success: true,
+      data: {
+        scope: req.user.role === "manager" ? "manager" : "all",
+        bookings: totals.bookings,
+        value: totals.value,
+        completedBookings: totals.completed,
+        completedAwaitingPayment: totals.completedAwaitingPayment,
+        ownedPackages,
+        statusDistribution,
+        monthlyRevenue,
+        popularPackages
       }
     });
   } catch (error) {
