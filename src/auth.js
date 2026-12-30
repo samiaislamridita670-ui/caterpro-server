@@ -107,7 +107,13 @@ function createAuth({ db, client }) {
       expiresIn: 60 * 60 * 24 * 7, // 7 days, matches previous JWT lifetime
       updateAge: 60 * 60 * 24
     },
-    account: { modelName: "accounts" },
+    account: {
+      modelName: "accounts",
+      accountLinking: {
+        enabled: true,
+        trustedProviders: ["google"]
+      }
+    },
     verification: { modelName: "verifications" },
 
     // `x-real-ip` is published by the Express middleware in server.js, so
