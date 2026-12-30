@@ -1110,17 +1110,47 @@ function gatewayEndpoint(path) {
 
 async function gatewayPost(url, params) {
   const form = new URLSearchParams();
+
   for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== null) form.append(key, String(value));
+    if (value !== undefined && value !== null) {
+      form.append(key, String(value));
+    }
   }
+
   const response = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: form,
     signal: AbortSignal.timeout(20000)
   });
-  const text = await response.text();
-  try { return JSON.parse(text); } catch { return { status: "ERROR", failedreason: "Invalid gateway response" }; }
+
+  const responseText = await response.text();
+
+  let result;
+  try {
+    result = JSON.parse(responseText);
+  } catch {
+    result = {
+      status: "ERROR",
+      failedreason: "Invalid gateway response"
+    };
+  }
+
+  const gatewayStatus = String(result.status || "UNKNOWN");
+  const failedReason = String(result.failedreason || "")
+    .replace(/[\r\n]/g, " ")
+    .slice(0, 200);
+
+  if (!response.ok || gatewayStatus.toUpperCase() !== "SUCCESS") {
+    console.error("SSLCommerz initialization diagnostic:", {
+      httpStatus: response.status,
+      gatewayStatus,
+      failedReason: failedReason || "Not provided",
+      responseType: response.headers.get("content-type") || "unknown"
+    });
+  }
+
+  return result;
 }
 
 // Server-side transaction verification (never trust the browser callback alone)
@@ -2120,5 +2150,3 @@ connectDB().finally(() => {
     }
   });
 });
-
-
