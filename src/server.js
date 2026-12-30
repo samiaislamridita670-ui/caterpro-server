@@ -20,7 +20,7 @@ const EXTRA_ORIGINS = `${process.env.CLIENT_URL || ""},${process.env.CORS_ORIGIN
 
 app.use(cors({
   origin: (origin, callback) => {
-    if (!origin || /^http:\/\/localhost(:\d+)?$/.test(origin) ||
+    if (!origin || origin === "https://caterpro-client-bay.vercel.app" || /^http:\/\/localhost(:\d+)?$/.test(origin) ||
         origin.endsWith(".netlify.app") ||
         EXTRA_ORIGINS.includes(origin)) return callback(null, true);
     // Disallowed origin: no CORS headers, so the browser blocks the response

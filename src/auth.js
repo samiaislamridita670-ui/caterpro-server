@@ -57,7 +57,7 @@ function createAuth({ db, client }) {
   const port = process.env.PORT || 5000;
 
   return betterAuth({
-    baseURL: process.env.BETTER_AUTH_URL || `http://localhost:${port}`,
+    baseURL: process.env.NODE_ENV === "production" ? "https://caterpro-client-bay.vercel.app" : (process.env.BETTER_AUTH_URL || `http://localhost:${port}`),
     secret: process.env.JWT_SECRET,
     telemetry: { enabled: false },
 
@@ -66,6 +66,7 @@ function createAuth({ db, client }) {
     database: mongodbAdapter(db, { client, transaction: false }),
 
     trustedOrigins: [
+      "https://caterpro-client-bay.vercel.app",
       "http://localhost:3000",
       "http://localhost:3001",
       ...originList(process.env.CLIENT_URL),
