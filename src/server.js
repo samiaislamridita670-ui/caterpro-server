@@ -1,4 +1,4 @@
-﻿require("dotenv").config();
+require("dotenv").config();
 
 const express = require("express");
 const cors = require("cors");
@@ -1486,6 +1486,10 @@ app.post("/api/payments", auth, allow("customer"), database,
       return res.status(504).json({ success: false, message: "Payment gateway timed out. Please try again." });
     }
     if (error?.name === "TypeError" && /fetch/i.test(String(error.message))) {
+      console.error("Payment gateway fetch diagnostic:", {
+        name: error?.name,
+        causeCode: error?.cause?.code || "unknown"
+      });
       return res.status(502).json({ success: false, message: "Payment gateway is unreachable" });
     }
     console.error("Payment init error:", error.message);
